@@ -294,8 +294,6 @@ class SelectionOverlay extends St.Widget {
         // Before anything else, and unconditionally.
         this._releaseGrab();
 
-        // Hide before resolving: the caller captures the screen next, and the
-        // overlay must not be part of that frame.
         this.hide();
 
         // Destroying an actor from inside its own event handler is not safe.
@@ -417,13 +415,12 @@ export default class QuickSnapExtension extends Extension {
         this._settings = this.getSettings();
         this._overlay = null;
         this._flash = null;
-        this._repaintLaterId = 0;
 
         Main.wm.addKeybinding(
             CAPTURE_KEY,
             this._settings,
             Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
-            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW | Shell.ActionMode.POPUP,
             () => this._onCaptureShortcut());
     }
 
@@ -436,11 +433,6 @@ export default class QuickSnapExtension extends Extension {
         this._flash?.destroy();
         this._flash = null;
 
-        if (this._repaintLaterId) {
-            global.compositor.get_laters().remove(this._repaintLaterId);
-            this._repaintLaterId = 0;
-        }
-
         this._settings = null;
     }
 
@@ -452,9 +444,6 @@ export default class QuickSnapExtension extends Extension {
     }
 
     async _capture() {
-        // The overview paints over everything and would end up in the shot.
-        Main.overview.hide();
-
         // Read the settings up front. Everything past the first await may run
         // after disable() has already dropped them.
         const dim = this._settings.get_boolean('dim-background');
@@ -465,8 +454,15 @@ export default class QuickSnapExtension extends Extension {
         const overlay = new SelectionOverlay(dim, showSize);
         this._overlay = overlay;
 
-        let rect;
+        let rect, content, scale;
         try {
+            // Freeze the stage before taking focus, while popups are still visible.
+            const shooter = new Shell.Screenshot();
+            [content, scale] = await shooter.screenshot_stage_to_content();
+            if (this._overlay !== overlay)
+                return;
+
+            overlay.set_content(content);
             rect = await overlay.selectAsync();
         } finally {
             if (this._overlay === overlay)
@@ -476,8 +472,9 @@ export default class QuickSnapExtension extends Extension {
         if (!rect)
             return;
 
-        await this._waitForRepaint();
-        await this._copyToClipboard(rect);
+        await this._copyToClipboard(rect, content.get_texture(), scale);
+        if (!this._settings)
+            return;
 
         if (wantFlash)
             this._flashArea(rect);
@@ -486,23 +483,6 @@ export default class QuickSnapExtension extends Extension {
             global.display.get_sound_player().play_from_theme(
                 'screen-capture', 'Screenshot taken', null);
         }
-    }
-
-    /**
-     * Resolves once the compositor is idle, i.e. after the frame that no
-     * longer contains the overlay has been painted.
-     *
-     * @returns {Promise<void>}
-     */
-    _waitForRepaint() {
-        return new Promise(resolve => {
-            const laters = global.compositor.get_laters();
-            this._repaintLaterId = laters.add(Meta.LaterType.IDLE, () => {
-                this._repaintLaterId = 0;
-                resolve();
-                return GLib.SOURCE_REMOVE;
-            });
-        });
     }
 
     _clampToStage(rect) {
@@ -520,33 +500,17 @@ export default class QuickSnapExtension extends Extension {
         };
     }
 
-    async _copyToClipboard(rect) {
+    async _copyToClipboard(rect, texture, scale) {
         const {x, y, width, height} = this._clampToStage(rect);
         if (width < 1 || height < 1)
             return;
 
-        // Shell.Screenshot works in device pixels, the stage in logical ones.
-        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
         const stream = Gio.MemoryOutputStream.new_resizable();
-
-        await new Promise((resolve, reject) => {
-            const shooter = new Shell.Screenshot();
-            shooter.screenshot_area(
-                Math.round(x * scale),
-                Math.round(y * scale),
-                Math.round(width * scale),
-                Math.round(height * scale),
-                stream,
-                (obj, result) => {
-                    try {
-                        obj.screenshot_area_finish(result);
-                        resolve();
-                    } catch (e) {
-                        reject(e);
-                    }
-                });
-        });
-
+        await Shell.Screenshot.composite_to_stream(
+            texture,
+            Math.round(x * scale), Math.round(y * scale),
+            Math.round(width * scale), Math.round(height * scale),
+            scale, null, 0, 0, 1, stream);
         stream.close(null);
 
         St.Clipboard.get_default().set_content(
